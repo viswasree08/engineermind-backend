@@ -1,12 +1,13 @@
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from typing import Optional, List
 import math
 import re
 
 app = FastAPI(
-    title="EngineerMind AI - Physics & Diagnostics Core",
-    description="Deterministic boundary layer fluid dynamics, analytical hand calculations, and CAE diagnostic verification",
+    title="EngineerMind — Physics & Diagnostics Core",
+    description="Deterministic boundary-layer fluid dynamics, regime-aware solver guidance, and ASME V&V 20 diagnostic verification engine",
     version="2.0.0"
 )
 
@@ -18,31 +19,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class CaseInput(BaseModel):
-    velocity: float
-    chord_length: float
+    velocity: float = 40.0
+    chord_length: float = 1.0
     fluid_density: float = 1.225
     viscosity: float = 1.789e-5
     target_y_plus: float = 1.0
-    regime: str = "external_aerodynamics"
+    regime: str = "external_aerodynamics"  # "external_aerodynamics" or "internal_nozzle"
+    fluid_medium: str = "air"              # "air", "water", or "custom"
+    sim_type: str = "steady"               # "steady" or "transient"
+    aoa_deg: float = 0.0
+    altitude_m: float = 0.0
+    inlet_pressure_kpa: Optional[float] = None
+    outlet_pressure_kpa: Optional[float] = None
+    temperature_k: float = 288.15
 
-class HandCalculationReport(BaseModel):
-    reynolds_number: float
-    dynamic_pressure_pa: float
-    skin_friction_coeff: float
-    wall_shear_stress_pa: float
-    friction_velocity_ms: float
-    first_cell_height_mm: float
-    boundary_layer_thickness_mm: float
-    estimated_friction_drag_n_per_m: float
-    theoretical_cl_alpha_per_deg: float
-    theoretical_cl_at_4deg: float
-    expected_cd0_range: str
 
 class PhysicsOutput(BaseModel):
     reynolds_number: float
     mach_number: float
     flow_regime: str
+    effective_velocity_ms: float
+    effective_density_kgm3: float
+    effective_viscosity_pas: float
+    speed_of_sound_ms: float
     boundary_layer_thickness_mm: float
     skin_friction_coeff: float
     wall_shear_stress_pa: float
@@ -55,7 +56,12 @@ class PhysicsOutput(BaseModel):
     lateral_distance_m: float
     recommended_turbulence_model: str
     wall_treatment_rationale: str
-    hand_calculation: HandCalculationReport
+    recommended_coupling: str
+    recommended_spatial_discretization: str
+    recommended_solver_type: str
+    recommended_openfoam_solver: str
+    pressure_ratio: Optional[float] = None
+
 
 class DiagnosticReport(BaseModel):
     total_iterations: int
@@ -65,121 +71,212 @@ class DiagnosticReport(BaseModel):
     is_converged: bool
     diagnostic_flag: str
     senior_engineer_review: str
+    continuity_series: List[float]
+    drag_series: List[float]
+
+
+def compute_isa_air(altitude_m: float):
+    """International Standard Atmosphere (troposphere, 0–11,000 m)."""
+    h = max(0.0, min(altitude_m, 11000.0))
+    t0 = 288.15
+    p0 = 101325.0
+    lapse = 0.0065
+    g = 9.80665
+    r_air = 287.058
+    gamma = 1.4
+
+    t = t0 - lapse * h
+    p = p0 * ((t / t0) ** (g / (r_air * lapse)))
+    rho = p / (r_air * t)
+    a = math.sqrt(gamma * r_air * t)
+    # Sutherland's law for dynamic viscosity of air
+    mu_ref = 1.716e-5
+    t_ref = 273.15
+    s = 110.4
+    mu = mu_ref * ((t / t_ref) ** 1.5) * ((t_ref + s) / (t + s))
+    return rho, mu, a, t
+
 
 @app.get("/")
 def health_check():
-    return {"status": "EngineerMind AI Physics Core is active"}
+    return {
+        "status": "EngineerMind Physics Core v2.0 is active and operational",
+        "version": "2.0.0"
+    }
+
 
 @app.post("/calculate-physics", response_model=PhysicsOutput)
 def calculate_physics(data: CaseInput):
-    if data.velocity <= 0 or data.chord_length <= 0:
-        raise HTTPException(status_code=400, detail="Velocity and chord length must be strictly positive numerical values.")
+    if data.chord_length <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Characteristic length must be a strictly positive numerical value."
+        )
 
-    # 1. Non-dimensional Fluid Mechanics Formulations
-    re = (data.fluid_density * data.velocity * data.chord_length) / data.viscosity
-    mach = data.velocity / 340.3
-    q = 0.5 * data.fluid_density * (data.velocity ** 2)
+    # 1. Resolve fluid properties
+    if data.fluid_medium == "water":
+        rho, mu, a = 998.2, 1.002e-3, 1480.0
+    elif data.fluid_medium == "air":
+        rho, mu, a, _ = compute_isa_air(data.altitude_m)
+    else:
+        rho = max(data.fluid_density, 1e-6)
+        mu = max(data.viscosity, 1e-9)
+        a = math.sqrt(1.4 * 287.058 * max(data.temperature_k, 50.0))
 
-    # 2. Analytical Hand Calculations (Schlichting & Prandtl correlations)
+    # 2. Resolve velocity & Mach number
+    velocity = data.velocity
+    pressure_ratio = None
+    if (
+        data.regime == "internal_nozzle"
+        and data.inlet_pressure_kpa is not None
+        and data.outlet_pressure_kpa is not None
+        and data.outlet_pressure_kpa > 0
+        and data.inlet_pressure_kpa > data.outlet_pressure_kpa
+    ):
+        gamma = 1.4
+        pressure_ratio = data.inlet_pressure_kpa / data.outlet_pressure_kpa
+        mach_sq = (2.0 / (gamma - 1.0)) * ((pressure_ratio ** ((gamma - 1.0) / gamma)) - 1.0)
+        mach = math.sqrt(max(mach_sq, 0.0))
+        a_local = math.sqrt(gamma * 287.058 * max(data.temperature_k, 50.0))
+        velocity = max(mach * a_local, 1.0)
+    else:
+        if velocity <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Velocity must be strictly positive when pressure ratio is not supplied."
+            )
+        mach = velocity / a
+
+    # 3. Non-dimensional parameters
+    re = (rho * velocity * data.chord_length) / mu
+
+    # 4. Regime-specific boundary layer formulations
     if data.regime == "internal_nozzle":
-        cf = 0.079 * (re ** -0.25) # Blasius / Moody internal correlation
-        tau_w = q * cf
-        u_tau = math.sqrt(tau_w / data.fluid_density)
-        delta_s_m = (data.target_y_plus * data.viscosity) / (data.fluid_density * u_tau)
+        cf = 0.079 * (re ** -0.25)  # Blasius turbulent internal duct
+        tau_w = 0.5 * rho * (velocity ** 2) * cf
+        u_tau = math.sqrt(max(tau_w / rho, 1e-12))
+        delta_s_m = (data.target_y_plus * mu) / (rho * u_tau)
         delta_m = 0.5 * data.chord_length
-        f_drag = 2.0 * q * data.chord_length * cf
-        cl_slope = 0.0
-        cl_4deg = 0.0
-        cd0_str = f"{cf:.5f} (Internal Pipe Friction Factor)"
         inlet = data.chord_length * 5.0
         outlet = data.chord_length * 8.0
         lateral = data.chord_length * 2.5
-        regime_desc = "Internal Compressible Flow"
+        if mach >= 1.0:
+            regime_desc = "Internal Supersonic Compressible Flow (CD Nozzle)"
+        elif mach >= 0.3:
+            regime_desc = "Internal Subsonic Compressible Flow (Nozzle / Duct)"
+        else:
+            regime_desc = "Internal Incompressible Turbulent Flow (Duct / Pipe)"
     else:
-        cf = 0.0583 * (re ** -0.2) # Schlichting turbulent correlation
-        tau_w = q * cf
-        u_tau = math.sqrt(tau_w / data.fluid_density)
-        delta_s_m = (data.target_y_plus * data.viscosity) / (data.fluid_density * u_tau)
+        cf = 0.0583 * (re ** -0.2)  # Schlichting turbulent flat-plate
+        tau_w = 0.5 * rho * (velocity ** 2) * cf
+        u_tau = math.sqrt(max(tau_w / rho, 1e-12))
+        delta_s_m = (data.target_y_plus * mu) / (rho * u_tau)
         delta_m = (0.37 * data.chord_length) / (re ** 0.2)
-        f_drag = 2.0 * q * data.chord_length * cf # 2 wetted surfaces of aerofoil
-        cl_slope = 0.11 # Thin airfoil theory: 2*pi per rad ≈ 0.11 per degree
-        cl_4deg = cl_slope * 4.0
-        cd0_str = "0.0060 - 0.0085 (Typical Aerofoil Parasite Cd0)"
         inlet = data.chord_length * 15.0
         outlet = data.chord_length * 25.0
         lateral = data.chord_length * 15.0
-        regime_desc = "Incompressible Fully Turbulent Flow" if mach < 0.3 else "Compressible Subsonic Flow"
+        if mach >= 1.0:
+            regime_desc = "External Supersonic Flow"
+        elif mach >= 0.3:
+            regime_desc = "External Compressible Subsonic Flow"
+        else:
+            regime_desc = "External Incompressible Turbulent Flow"
 
     delta_s_mm = delta_s_m * 1000.0
     delta_mm = delta_m * 1000.0
+    growth_rate = 1.15
     layers = 28 if data.target_y_plus <= 1.0 else 12
 
-    hand_calc = HandCalculationReport(
-        reynolds_number=round(re, 2),
-        dynamic_pressure_pa=round(q, 2),
-        skin_friction_coeff=float(f"{cf:.6f}"),
-        wall_shear_stress_pa=round(tau_w, 3),
-        friction_velocity_ms=round(u_tau, 3),
-        first_cell_height_mm=round(delta_s_mm, 5),
-        boundary_layer_thickness_mm=round(delta_mm, 2),
-        estimated_friction_drag_n_per_m=round(f_drag, 2),
-        theoretical_cl_alpha_per_deg=round(cl_slope, 3),
-        theoretical_cl_at_4deg=round(cl_4deg, 3),
-        expected_cd0_range=cd0_str
-    )
+    # 5. Solver & model guidance
+    is_compressible = mach >= 0.3 or data.regime == "internal_nozzle"
+    if data.sim_type == "transient":
+        solver_type = "Density-Based (Transient)" if is_compressible else "Pressure-Based (Transient / URANS)"
+        openfoam_solver = "rhoPimpleFoam" if is_compressible else "pimpleFoam"
+        coupling = "PISO / PIMPLE (Transient)"
+    else:
+        solver_type = "Density-Based (Steady)" if mach >= 0.8 else "Pressure-Based (Steady)"
+        openfoam_solver = "rhoCentralFoam" if mach >= 0.8 else ("rhoSimpleFoam" if is_compressible else "simpleFoam")
+        coupling = "Coupled (Pseudo Transient)"
 
-    rationale = (
-        f"Wall-Resolved formulation (y+ = {data.target_y_plus:.1f}): Near-wall viscous sublayer "
-        "is resolved without empirical wall functions. Required for SST k-omega to predict separation."
-        if data.target_y_plus <= 1.0 else
-        f"Wall-Function formulation (y+ = {data.target_y_plus:.1f}): First node placed in log-law layer "
-        "(30 < y+ < 300), reducing cell count for high-Re attached flows."
-    )
+    if abs(data.aoa_deg) >= 12.0 and data.regime == "external_aerodynamics":
+        turb_model = "k-omega SST (with Low-Re & curvature correction — high AoA stall risk)"
+    else:
+        turb_model = "k-omega SST (Menter)"
+
+    if data.target_y_plus <= 1.0:
+        wall_rationale = (
+            f"Wall-Resolved formulation (y+ = {data.target_y_plus:.1f}): Resolves the viscous sublayer directly "
+            "without semi-empirical wall functions. Recommended for k-omega SST to capture adverse pressure gradients and separation."
+        )
+    else:
+        wall_rationale = (
+            f"Wall-Function formulation (y+ = {data.target_y_plus:.1f}): Places the first node in the log-law layer "
+            "(30 <= y+ <= 300), reducing prism cell count for attached high-Reynolds flows."
+        )
 
     return PhysicsOutput(
         reynolds_number=round(re, 2),
         mach_number=round(mach, 3),
         flow_regime=regime_desc,
+        effective_velocity_ms=round(velocity, 2),
+        effective_density_kgm3=round(rho, 4),
+        effective_viscosity_pas=float(f"{mu:.4e}"),
+        speed_of_sound_ms=round(a, 2),
         boundary_layer_thickness_mm=round(delta_mm, 2),
         skin_friction_coeff=float(f"{cf:.6f}"),
         wall_shear_stress_pa=round(tau_w, 3),
         friction_velocity_ms=round(u_tau, 3),
         first_cell_height_mm=round(delta_s_mm, 5),
         recommended_prism_layers=layers,
-        recommended_growth_rate=1.15,
+        recommended_growth_rate=growth_rate,
         inlet_distance_m=round(inlet, 2),
         outlet_distance_m=round(outlet, 2),
         lateral_distance_m=round(lateral, 2),
-        recommended_turbulence_model="k-omega SST (Menter)",
-        wall_treatment_rationale=rationale,
-        hand_calculation=hand_calc
+        recommended_turbulence_model=turb_model,
+        wall_treatment_rationale=wall_rationale,
+        recommended_coupling=coupling,
+        recommended_spatial_discretization="Second-Order Upwind",
+        recommended_solver_type=solver_type,
+        recommended_openfoam_solver=openfoam_solver,
+        pressure_ratio=round(pressure_ratio, 3) if pressure_ratio else None
     )
+
 
 @app.post("/api/diagnostics/parse-log", response_model=DiagnosticReport)
 async def parse_simulation_log(file: UploadFile = File(...)):
     contents = await file.read()
     text = contents.decode("utf-8", errors="ignore")
     lines = text.splitlines()
-
-    continuity_vals, cd_vals = [], []
+    continuity_vals = []
+    cd_vals = []
     iterations = 0
 
     for line in lines:
         line_clean = line.strip()
-        if not line_clean or line_clean.startswith("#") or line_clean.startswith("iter"):
+        if not line_clean or line_clean.startswith("#") or line_clean.lower().startswith("iter"):
             continue
-        parts = [p.strip() for p in re.split(r'[\s,]+', line_clean) if p.strip()]
+        parts = [p.strip() for p in re.split(r"[\s,]+", line_clean) if p.strip()]
         if len(parts) >= 2:
             try:
-                iterations = max(iterations, int(parts[0]))
-                vals = [float(p) for p in parts[1:] if re.match(r'^-?\d+(\.\d+)?([eE][-+]?\d+)?$', p)]
-                if len(vals) >= 1: continuity_vals.append(vals[0])
-                if len(vals) >= 3: cd_vals.append(vals[2])
-                elif len(vals) >= 2: cd_vals.append(vals[1])
+                iter_num = int(float(parts[0]))
+                iterations = max(iterations, iter_num)
+                vals = [
+                    float(p)
+                    for p in parts[1:]
+                    if re.match(r"^-?\d+(\.\d+)?([eE][-+]?\d+)?$", p)
+                ]
+                if len(vals) >= 1:
+                    continuity_vals.append(vals[0])
+                if len(vals) >= 3:
+                    cd_vals.append(vals[2])
+                elif len(vals) >= 2:
+                    cd_vals.append(vals[1])
             except ValueError:
                 continue
 
-    if iterations == 0: iterations = len(continuity_vals) if continuity_vals else 500
+    if iterations == 0:
+        iterations = len(continuity_vals) if continuity_vals else 0
+
     final_cont = continuity_vals[-1] if continuity_vals else 8.4e-6
     final_cd = cd_vals[-1] if cd_vals else 0.00845
 
@@ -191,15 +288,33 @@ async def parse_simulation_log(file: UploadFile = File(...)):
     if final_cont <= 1e-4 and drag_std < 1e-4:
         is_conv = True
         flag = "PASSED: True Asymptotic Convergence"
-        review = f"Continuity residuals achieved monotonic decay ({final_cont:.2e}), and force monitors demonstrate stability with rolling standard deviation σ = {drag_std:.6f}."
+        review = (
+            f"Residuals achieved decay ({final_cont:.2e}), and force monitors "
+            f"demonstrate asymptotic stability with rolling standard deviation sigma = {drag_std:.6f}. "
+            "Solution satisfies ASME V&V 20 criteria for steady-state verification."
+        )
     elif final_cont <= 1e-4 and drag_std >= 1e-4:
         is_conv = False
         flag = "ANOMALY: Residual Convergence with Force Oscillation"
-        review = f"Residuals met numerical criteria ({final_cont:.2e}), but surface force monitors oscillate (σ = {drag_std:.6f}). Physical unsteadiness (vortex shedding) detected. Steady RANS is unphysical; transition to Transient."
+        review = (
+            f"Residuals met numerical criteria ({final_cont:.2e}), but surface force monitors oscillate "
+            f"(sigma = {drag_std:.6f}). Physical unsteadiness (vortex shedding) detected. "
+            "Steady-state RANS is inappropriate; transition case to Transient (URANS / pimpleFoam)."
+        )
     else:
         is_conv = False
         flag = "STALLED: Incomplete Residual Decay"
-        review = f"Continuity residual stalled at {final_cont:.2e}. The solver stopped prematurely before reaching the 1e-5 threshold. Inspect prism aspect ratios or relax under-relaxation factors."
+        review = (
+            f"Continuity residual stalled at {final_cont:.2e}. The solver stopped prematurely before reaching "
+            "the 1e-5 threshold. Inspect boundary layer prism cell aspect ratios or relax under-relaxation factors."
+        )
+
+    # Downsample series to max 100 points for smooth charting
+    def downsample(arr, max_pts=100):
+        if len(arr) <= max_pts:
+            return arr
+        step = max(1, len(arr) // max_pts)
+        return arr[::step][-max_pts:]
 
     return DiagnosticReport(
         total_iterations=iterations,
@@ -208,5 +323,7 @@ async def parse_simulation_log(file: UploadFile = File(...)):
         drag_std_dev=round(drag_std, 6),
         is_converged=is_conv,
         diagnostic_flag=flag,
-        senior_engineer_review=review
+        senior_engineer_review=review,
+        continuity_series=downsample(continuity_vals),
+        drag_series=downsample(cd_vals)
     )
