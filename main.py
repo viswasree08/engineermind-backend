@@ -4,6 +4,8 @@ from pydantic import BaseModel
 from typing import Optional, List
 import math
 import re
+import tempfile
+import os
 
 app = FastAPI(
     title="EngineerMind — Physics & Diagnostics Core",
@@ -73,6 +75,22 @@ class DiagnosticReport(BaseModel):
     senior_engineer_review: str
     continuity_series: List[float]
     drag_series: List[float]
+
+
+class GeometryInspectResponse(BaseModel):
+    filename: str
+    format: str
+    dimension: str
+    dx: float
+    dy: float
+    dz: float
+    solid_count: int
+    face_count: int
+    volume: float
+    surface_area: float
+    is_watertight_candidate: bool
+    preview_points: List[List[float]]
+    note: str
 
 
 def compute_isa_air(altitude_m: float):
@@ -327,3 +345,84 @@ async def parse_simulation_log(file: UploadFile = File(...)):
         continuity_series=downsample(continuity_vals),
         drag_series=downsample(cd_vals)
     )
+
+@app.post("/api/geometry/inspect", response_model=GeometryInspectResponse)
+async def inspect_cad_geometry(file: UploadFile = File(...)):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in [".step", ".stp", ".igs", ".iges"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported CAD format. Upload .step, .stp, .igs, or .iges."
+        )
+
+    contents = await file.read()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(contents)
+            tmp_path = tmp.name
+
+        import cadquery as cq
+        if ext in [".step", ".stp"]:
+            shape = cq.importers.importStep(tmp_path)
+        else:
+            # OpenCASCADE IGES fallback via OCP
+            from OCP.IGESControl import IGESControl_Reader
+            from OCP.TopoDS import TopoDS_Shape
+            reader = IGESControl_Reader()
+            status = reader.ReadFile(tmp_path)
+            if status != 1:
+                raise HTTPException(status_code=400, detail="Could not read IGES file.")
+            reader.TransferRoots()
+            ocp_shape = reader.OneShape()
+            shape = cq.Shape(ocp_shape)
+
+        val = shape.val()
+        bb = val.BoundingBox()
+        dx = round(float(bb.xlen), 5)
+        dy = round(float(bb.ylen), 5)
+        dz = round(float(bb.zlen), 5)
+
+        solids = shape.solids().vals() if hasattr(shape, "solids") else []
+        faces = shape.faces().vals() if hasattr(shape, "faces") else []
+        solid_count = len(solids)
+        face_count = len(faces)
+        volume = round(float(val.Volume()), 6) if solid_count > 0 else 0.0
+        area = round(float(val.Area()), 6) if face_count > 0 else 0.0
+
+        dim = "2D" if (dz == 0 or (dx > 0 and dz / dx < 0.001)) else "3D"
+        is_watertight = solid_count > 0 and volume > 0
+
+        # Sample vertices for lightweight 2D X-Y browser preview
+        verts = val.Vertices() if hasattr(val, "Vertices") else []
+        step = max(1, len(verts) // 1200)
+        preview = []
+        for v in verts[::step]:
+            pt = v.toTuple()
+            preview.append([round(pt[0], 5), round(pt[1], 5)])
+
+        note = (
+            f"B-Rep inspected via OpenCASCADE: {solid_count} solid(s), {face_count} face(s). "
+            + ("Closed solid ready for domain extraction." if is_watertight else "Open surface/shell detected — stitch before meshing.")
+        )
+
+        return GeometryInspectResponse(
+            filename=file.filename or "model" + ext,
+            format=ext.upper().lstrip("."),
+            dimension=dim,
+            dx=dx, dy=dy, dz=dz,
+            solid_count=solid_count,
+            face_count=face_count,
+            volume=volume,
+            surface_area=area,
+            is_watertight_candidate=is_watertight,
+            preview_points=preview,
+            note=note
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"CAD inspection failed: {str(e)}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
