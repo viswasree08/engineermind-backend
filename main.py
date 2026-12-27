@@ -366,16 +366,16 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         if ext in [".step", ".stp"]:
             shape = cq.importers.importStep(tmp_path)
         else:
-            # OpenCASCADE IGES fallback via OCP
             from OCP.IGESControl import IGESControl_Reader
-            from OCP.TopoDS import TopoDS_Shape
             reader = IGESControl_Reader()
             status = reader.ReadFile(tmp_path)
             if status != 1:
                 raise HTTPException(status_code=400, detail="Could not read IGES file.")
             reader.TransferRoots()
             ocp_shape = reader.OneShape()
-            shape = cq.Shape(ocp_shape)
+            if ocp_shape.IsNull():
+                raise HTTPException(status_code=400, detail="IGES file contained no transferable geometry.")
+            shape = cq.Workplane().newObject([cq.Shape.cast(ocp_shape)])
 
         val = shape.val()
         bb = val.BoundingBox()
@@ -387,11 +387,20 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         faces = shape.faces().vals() if hasattr(shape, "faces") else []
         solid_count = len(solids)
         face_count = len(faces)
-        volume = round(float(val.Volume()), 6) if solid_count > 0 else 0.0
-        area = round(float(val.Area()), 6) if face_count > 0 else 0.0
+        try:
+            volume = round(float(val.Volume()), 6) if solid_count > 0 else 0.0
+        except Exception:
+            volume = 0.0
+        try:
+            area = round(float(val.Area()), 6) if face_count > 0 else 0.0
+        except Exception:
+            area = 0.0
 
-        dim = "2D" if (dz == 0 or (dx > 0 and dz / dx < 0.001)) else "3D"
-        is_watertight = solid_count > 0 and volume > 0
+        val = shape.val()
+        bb = val.BoundingBox()
+        dx = round(float(bb.xlen), 5)
+        dy = round(float(bb.ylen), 5)
+        dz = round(float(bb.zlen), 5)
 
         # Sample vertices for lightweight 2D X-Y browser preview
         verts = val.Vertices() if hasattr(val, "Vertices") else []
