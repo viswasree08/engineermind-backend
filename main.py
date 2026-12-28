@@ -346,6 +346,7 @@ async def parse_simulation_log(file: UploadFile = File(...)):
         drag_series=downsample(cd_vals)
     )
 
+
 @app.post("/api/geometry/inspect", response_model=GeometryInspectResponse)
 async def inspect_cad_geometry(file: UploadFile = File(...)):
     ext = os.path.splitext(file.filename or "")[1].lower()
@@ -396,11 +397,8 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         except Exception:
             area = 0.0
 
-        val = shape.val()
-        bb = val.BoundingBox()
-        dx = round(float(bb.xlen), 5)
-        dy = round(float(bb.ylen), 5)
-        dz = round(float(bb.zlen), 5)
+        dim = "2D" if (dz == 0 or (dx > 0 and dz / dx < 0.001)) else "3D"
+        is_watertight = solid_count > 0 and volume > 0
 
         # Sample vertices for lightweight 2D X-Y browser preview
         verts = val.Vertices() if hasattr(val, "Vertices") else []
