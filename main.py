@@ -448,3 +448,71 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
+import io
+import re
+from pypdf import PdfReader
+
+
+@app.post("/api/validation/extract-pdf")
+async def extract_reference_pdf(file: UploadFile = File(...)):
+    """Extract candidate CFD benchmark metrics and setup conditions from a reference PDF."""
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a .pdf reference document.")
+
+    try:
+        raw = await file.read()
+        reader = PdfReader(io.BytesIO(raw))
+        page_count = len(reader.pages)
+        max_pages = min(page_count, 20)
+        full_text = "\n".join((reader.pages[i].extract_text() or "") for i in range(max_pages))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read PDF: {exc}")
+
+    # Compact whitespace for cleaner regex matching
+    clean_text = re.sub(r"\s+", " ", full_text)
+
+    # Extract common CFD flow conditions
+    setup_hints = {}
+    re_match = re.search(r"(?:Reynolds(?:\s+number)?|Re)\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?(?:\s*[x×]\s*10\^?[0-9]+|[eE][+-]?[0-9]+)?)", clean_text, re.IGNORECASE)
+    if re_match:
+        setup_hints["reynolds"] = re_match.group(1).strip()
+
+    ma_match = re.search(r"(?:Mach(?:\s+number)?|Ma)\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?)", clean_text, re.IGNORECASE)
+    if ma_match:
+        setup_hints["mach"] = ma_match.group(1).strip()
+
+    turb_match = re.search(r"(k-omega\s*SST|k-ω\s*SST|k-epsilon|k-ε|Spalart-Allmaras|LES|RANS|URANS)", clean_text, re.IGNORECASE)
+    if turb_match:
+        setup_hints["turbulence_model"] = turb_match.group(1).strip()
+
+    # Extract candidate benchmark metrics (Cl, Cd, Cm, ΔP, Nu)
+    metric_patterns = [
+        ("Cl", "", r"\bC_?[lL]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
+        ("Cd", "", r"\bC_?[dD]\s*[=:]\s*([0-9]+\.[0-9]+)"),
+        ("Cm", "", r"\bC_?[mM]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
+        ("Pressure Drop", "Pa", r"(?:pressure\s+drop|ΔP)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(Pa|kPa)?"),
+        ("Nusselt (Nu)", "", r"\bNu\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
+    ]
+
+    candidates = []
+    seen = set()
+    for name, default_unit, pattern in metric_patterns:
+        for m in re.finditer(pattern, clean_text, re.IGNORECASE):
+            val = m.group(1)
+            unit = m.group(2) if (m.lastindex and m.lastindex >= 2 and m.group(2)) else default_unit
+            key = (name, val)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append({"metric": name, "unit": unit, "value": float(val)})
+            if len(candidates) >= 8:
+                break
+
+    return {
+        "filename": file.filename,
+        "page_count": page_count,
+        "pages_scanned": max_pages,
+        "setup_hints": setup_hints,
+        "candidates": candidates,
+        "excerpt": clean_text[:500].strip(),
+    }
