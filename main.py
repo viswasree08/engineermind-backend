@@ -413,11 +413,9 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         preview_tris = []
         try:
             max_span = max(dx, dy, dz, 0.001)
-            tol = max_span * 0.015
+            tol = max_span * 0.04
             verts_t, tris_t = val.tessellate(tol)
-            max_tris = 4000
-            step_t = max(1, len(tris_t) // max_tris)
-            for tri in tris_t[::step_t]:
+            for tri in tris_t:
                 for idx in tri:
                     v = verts_t[idx]
                     preview_tris.extend([round(v.x, 5), round(v.y, 5), round(v.z, 5)])
