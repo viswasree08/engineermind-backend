@@ -440,8 +440,8 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
             surface_area=area,
             is_watertight_candidate=is_watertight,
             preview_points=preview,
-            note=note
             preview_triangles=preview_tris,
+            note=note
         )
     except HTTPException:
         raise
