@@ -400,13 +400,13 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         dim = "2D" if (dz == 0 or (dx > 0 and dz / dx < 0.001)) else "3D"
         is_watertight = solid_count > 0 and volume > 0
 
-        # Sample vertices for lightweight 2D X-Y browser preview
+        # Sample vertices for 3D Three.js browser preview
         verts = val.Vertices() if hasattr(val, "Vertices") else []
         step = max(1, len(verts) // 1200)
         preview = []
         for v in verts[::step]:
             pt = v.toTuple()
-            preview.append([round(pt[0], 5), round(pt[1], 5)])
+            preview.append([round(pt[0], 5), round(pt[1], 5), round(pt[2], 5)])
 
         note = (
             f"B-Rep inspected via OpenCASCADE: {solid_count} solid(s), {face_count} face(s). "
