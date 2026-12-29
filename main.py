@@ -405,23 +405,24 @@ async def inspect_cad_geometry(file: UploadFile = File(...)):
         verts = val.Vertices() if hasattr(val, "Vertices") else []
         step = max(1, len(verts) // 1200)
         preview = []
-        # Tessellate B-Rep into 3D surface triangles for solid Three.js rendering
-     preview_tris = []
-     try:
-         max_span = max(dx, dy, dz, 0.001)
-         tol = max_span * 0.015
-         verts_t, tris_t = val.tessellate(tol)
-         max_tris = 4000
-         step_t = max(1, len(tris_t) // max_tris)
-         for tri in tris_t[::step_t]:
-             for idx in tri:
-                 v = verts_t[idx]
-                 preview_tris.extend([round(v.x, 5), round(v.y, 5), round(v.z, 5)])
-     except Exception:
-         preview_tris = []
         for v in verts[::step]:
             pt = v.toTuple()
             preview.append([round(pt[0], 5), round(pt[1], 5), round(pt[2], 5)])
+
+        # Tessellate B-Rep into 3D surface triangles for solid Three.js rendering
+        preview_tris = []
+        try:
+            max_span = max(dx, dy, dz, 0.001)
+            tol = max_span * 0.015
+            verts_t, tris_t = val.tessellate(tol)
+            max_tris = 4000
+            step_t = max(1, len(tris_t) // max_tris)
+            for tri in tris_t[::step_t]:
+                for idx in tri:
+                    v = verts_t[idx]
+                    preview_tris.extend([round(v.x, 5), round(v.y, 5), round(v.z, 5)])
+        except Exception:
+            preview_tris = []
 
         note = (
             f"B-Rep inspected via OpenCASCADE: {solid_count} solid(s), {face_count} face(s). "
