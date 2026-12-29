@@ -4,3 +4,4 @@ pydantic
 trimesh
 python-multipart
 cadquery
+pypdf
