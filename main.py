@@ -453,24 +453,32 @@ import re
 from pypdf import PdfReader
 
 
+import pdfplumber
+
+
 @app.post("/api/validation/extract-pdf")
 async def extract_reference_pdf(file: UploadFile = File(...)):
-    """Extract candidate CFD benchmark metrics and setup conditions from a reference PDF."""
+    """Extract CFD setup hints and labeled benchmark table values from a reference PDF."""
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a .pdf reference document.")
 
     try:
         raw = await file.read()
-        reader = PdfReader(io.BytesIO(raw))
-        page_count = len(reader.pages)
-        max_pages = min(page_count, 20)
-        full_text = "\n".join((reader.pages[i].extract_text() or "") for i in range(max_pages))
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            page_count = len(pdf.pages)
+            max_pages = min(page_count, 20)
+            full_text = "\n".join((pdf.pages[i].extract_text() or "") for i in range(max_pages))
+            all_tables = []
+            for i in range(max_pages):
+                for tbl in (pdf.pages[i].extract_tables() or []):
+                    if tbl and len(tbl) >= 2:
+                        all_tables.append(tbl)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read PDF: {exc}")
 
     clean_text = re.sub(r"\s+", " ", full_text)
 
-    # 1. Extract CFD flow conditions with strict word boundaries
+    # 1. Extract CFD flow conditions
     setup_hints = {}
     re_match = re.search(
         r"\b(?:Reynolds(?:\s+number)?|Re)\b[^0-9]{0,20}"
@@ -497,40 +505,60 @@ async def extract_reference_pdf(file: UploadFile = File(...)):
     if turb_match:
         setup_hints["turbulence_model"] = turb_match.group(1).strip()
 
-    # 2. Extract inline metrics (e.g., Cl = 0.84, Cd: 0.012, ΔP = 120 Pa)
-    metric_patterns = [
-        ("Cl", "", r"\bC_?[lL]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
-        ("Cd", "", r"\bC_?[dD]\s*[=:]\s*([0-9]+\.[0-9]+)"),
-        ("Cm", "", r"\bC_?[mM]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
-        ("Pressure Drop", "Pa", r"(?:pressure\s+drop|ΔP)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(Pa|kPa)?"),
-        ("Nusselt (Nu)", "", r"\bNu\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
-    ]
-
     candidates = []
     seen = set()
-    for name, default_unit, pattern in metric_patterns:
-        for m in re.finditer(pattern, clean_text, re.IGNORECASE):
-            val = m.group(1)
-            unit = m.group(2) if (m.lastindex and m.lastindex >= 2 and m.group(2)) else default_unit
-            key = (name, val)
-            if key in seen:
+
+    # 2. Extract labeled numeric cells from real PDF tables
+    for tbl in all_tables:
+        header = [re.sub(r"\s+", " ", str(c or "")).strip() for c in tbl[0]]
+        header_join = " ".join(header).lower()
+        if not any(k in header_join for k in ["lift", "drag", "cl", "cd", "cm", "pressure", "nusselt", "mach", "angle", "aoa", "reynolds"]):
+            continue
+
+        for row in tbl[1:]:
+            cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row]
+            if not cells:
                 continue
-            seen.add(key)
-            candidates.append({"metric": name, "unit": unit, "value": float(val)})
+            row_label = cells[0] or "Row"
+            for col_idx in range(1, min(len(cells), len(header))):
+                val_str = cells[col_idx].replace(",", "")
+                m = re.match(r"^-?[0-9]+\.[0-9]+$", val_str)
+                if not m:
+                    continue
+                col_name = header[col_idx] if header[col_idx] else f"Col {col_idx}"
+                metric_label = f"{col_name} ({row_label})"
+                key = (metric_label, val_str)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append({"metric": metric_label, "unit": "", "value": float(val_str)})
+                if len(candidates) >= 8:
+                    break
             if len(candidates) >= 8:
                 break
+        if len(candidates) >= 8:
+            break
 
-    # 3. Fallback: if no inline "=" metrics found, look for numeric rows near Lift/Drag tables
+    # 3. Fallback: inline "= value" metrics if no tables matched
     if not candidates:
-        table_block = re.search(
-            r"(?:Table\s*\d+[^.]*(?:lift|drag|coefficient|result)|Lift\s+coefficient)(.{0,600})",
-            clean_text,
-            re.IGNORECASE,
-        )
-        if table_block:
-            nums = re.findall(r"\b([0-9]+\.[0-9]{2,4})\b", table_block.group(1))
-            for idx, val in enumerate(nums[:6]):
-                candidates.append({"metric": f"Table Value {idx + 1}", "unit": "", "value": float(val)})
+        metric_patterns = [
+            ("Cl", "", r"\bC_?[lL]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
+            ("Cd", "", r"\bC_?[dD]\s*[=:]\s*([0-9]+\.[0-9]+)"),
+            ("Cm", "", r"\bC_?[mM]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
+            ("Pressure Drop", "Pa", r"(?:pressure\s+drop|ΔP)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)\s*(Pa|kPa)?"),
+            ("Nusselt (Nu)", "", r"\bNu\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
+        ]
+        for name, default_unit, pattern in metric_patterns:
+            for m in re.finditer(pattern, clean_text, re.IGNORECASE):
+                val = m.group(1)
+                unit = m.group(2) if (m.lastindex and m.lastindex >= 2 and m.group(2)) else default_unit
+                key = (name, val)
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append({"metric": name, "unit": unit, "value": float(val)})
+                if len(candidates) >= 8:
+                    break
 
     return {
         "filename": file.filename,
