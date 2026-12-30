@@ -468,24 +468,36 @@ async def extract_reference_pdf(file: UploadFile = File(...)):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read PDF: {exc}")
 
-    # Compact whitespace for cleaner regex matching
     clean_text = re.sub(r"\s+", " ", full_text)
 
-    # Extract common CFD flow conditions
+    # 1. Extract CFD flow conditions with strict word boundaries
     setup_hints = {}
-    re_match = re.search(r"(?:Reynolds(?:\s+number)?|Re)\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?(?:\s*[x×]\s*10\^?[0-9]+|[eE][+-]?[0-9]+)?)", clean_text, re.IGNORECASE)
+    re_match = re.search(
+        r"\b(?:Reynolds(?:\s+number)?|Re)\b[^0-9]{0,20}"
+        r"([0-9]+(?:\.[0-9]+)?\s*(?:[x×*]\s*10\s*\^?\s*[0-9]+|[eE][+-]?[0-9]+)|[0-9]{4,}(?:\.[0-9]+)?)",
+        clean_text,
+        re.IGNORECASE,
+    )
     if re_match:
         setup_hints["reynolds"] = re_match.group(1).strip()
 
-    ma_match = re.search(r"(?:Mach(?:\s+number)?|Ma)\s*[=:]?\s*([0-9]+(?:\.[0-9]+)?)", clean_text, re.IGNORECASE)
+    ma_match = re.search(
+        r"\b(?:Mach(?:\s+number)?|Ma)\b\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)",
+        clean_text,
+        re.IGNORECASE,
+    )
     if ma_match:
         setup_hints["mach"] = ma_match.group(1).strip()
 
-    turb_match = re.search(r"(k-omega\s*SST|k-ω\s*SST|k-epsilon|k-ε|Spalart-Allmaras|LES|RANS|URANS)", clean_text, re.IGNORECASE)
+    turb_match = re.search(
+        r"\b(Spalart[\s-]All?mar[ae]s|k[\s-]*omega\s*SST|k[\s-]*ω\s*SST|k[\s-]*epsilon|k[\s-]*ε|SST\s*k[\s-]*[ωo]|LES|URANS|RANS)\b",
+        clean_text,
+        re.IGNORECASE,
+    )
     if turb_match:
         setup_hints["turbulence_model"] = turb_match.group(1).strip()
 
-    # Extract candidate benchmark metrics (Cl, Cd, Cm, ΔP, Nu)
+    # 2. Extract inline metrics (e.g., Cl = 0.84, Cd: 0.012, ΔP = 120 Pa)
     metric_patterns = [
         ("Cl", "", r"\bC_?[lL]\s*[=:]\s*(-?[0-9]+\.[0-9]+)"),
         ("Cd", "", r"\bC_?[dD]\s*[=:]\s*([0-9]+\.[0-9]+)"),
@@ -507,6 +519,18 @@ async def extract_reference_pdf(file: UploadFile = File(...)):
             candidates.append({"metric": name, "unit": unit, "value": float(val)})
             if len(candidates) >= 8:
                 break
+
+    # 3. Fallback: if no inline "=" metrics found, look for numeric rows near Lift/Drag tables
+    if not candidates:
+        table_block = re.search(
+            r"(?:Table\s*\d+[^.]*(?:lift|drag|coefficient|result)|Lift\s+coefficient)(.{0,600})",
+            clean_text,
+            re.IGNORECASE,
+        )
+        if table_block:
+            nums = re.findall(r"\b([0-9]+\.[0-9]{2,4})\b", table_block.group(1))
+            for idx, val in enumerate(nums[:6]):
+                candidates.append({"metric": f"Table Value {idx + 1}", "unit": "", "value": float(val)})
 
     return {
         "filename": file.filename,
