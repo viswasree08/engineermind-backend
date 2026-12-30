@@ -5,3 +5,4 @@ trimesh
 python-multipart
 cadquery
 pypdf
+pdfplumber
